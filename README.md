@@ -16,10 +16,10 @@ The client, `rt`, is in [rt-cli](https://github.com/gschjetne/rt-cli). Depend on
 release tag:
 
 ```toml
-rt-api = { git = "https://github.com/gschjetne/rt-api", tag = "v0.1.2" }
+rt-api = { git = "https://github.com/gschjetne/rt-api", tag = "v0.2.0" }
 ```
 
 `Project::repo_path` and `PrincipalKind::Local` belong to the local daemon, which is gone;
-they go in 0.2.0.
+they go in a later release.
 
 MIT licensed.

@@ -31,8 +31,8 @@ api_types! {
         pub service: String,
         pub version: String,
         pub api: u32,
-        /// People sign in through a code host here (a cloud host), so `rt init` can connect
-        /// a repository to it.
+        /// People sign in through a code host here (a cloud host), so `rt login` can log
+        /// in to it.
         #[serde(default)]
         pub sign_in: bool,
     }
@@ -427,11 +427,13 @@ api_types! {
     }
 
     pub struct OpenSession {
-        /// The project; may be omitted when `repo_path` belongs to a registered project.
+        /// The project, which must exist; the clone's own when omitted.
         pub project: Option<String>,
-        /// Repository the document comes from; registers the project if it is unknown.
+        /// The clone's directory. On a cloud host its last part names the project of a clone
+        /// whose remote names no repository, made if it is new.
         pub repo_path: Option<String>,
-        /// The repository's `origin` remote, which identifies the project on a cloud host.
+        /// The repository's `origin` remote, which identifies the project on a cloud host,
+        /// made if it is new.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub repo_remote: Option<String>,
         /// Overrides the document's `work_package`.
@@ -523,7 +525,13 @@ api_types! {
         /// How the agent appears in logs, such as `coding agent`.
         pub name: String,
         pub role: TokenRole,
+        /// The only projects the token reaches, on one from before tokens were for the
+        /// whole account; empty on every newer one, which reaches all its creator's.
+        #[serde(default)]
         pub projects: Vec<String>,
+        /// The machine `rt login` got it on, by that machine's own word.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub client: Option<String>,
         pub creator: UserRef,
         #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
         pub created_at: Timestamp,
@@ -536,10 +544,12 @@ api_types! {
         pub revoked_reason: Option<String>,
     }
 
+    /// A token for the caller's whole account. Unknown fields are refused, so a caller
+    /// that still asks for some `projects` only is not given more than it asked for.
+    #[serde(deny_unknown_fields)]
     pub struct CreateToken {
         pub name: String,
         pub role: TokenRole,
-        pub projects: Vec<String>,
         /// Days until it expires; never when omitted.
         pub expires_in_days: Option<u32>,
     }
@@ -573,22 +583,24 @@ api_types! {
         pub token: Option<AgentToken>,
     }
 
-    /// `rt init` exchanges the one-time code the browser brought back for an agent token
-    /// (RFC 8252: a loopback redirect, with PKCE).
-    pub struct ConnectExchange {
-        pub code: String,
-        /// The PKCE verifier whose S256 challenge started the flow.
-        pub code_verifier: String,
-        /// The loopback address the code was sent to.
-        pub redirect_uri: String,
+    /// `rt login` asks whether the person has approved it in a browser yet. The link they
+    /// opened carries the S256 challenge of this verifier, which only that `rt` knows.
+    pub struct LoginPoll {
+        pub verifier: String,
     }
 
-    pub struct Connected {
-        /// The new agent token's secret, shown this once.
-        pub token: String,
-        pub record: AgentToken,
-        /// The project the repository is.
-        pub project: String,
+    #[serde(tag = "status", rename_all = "kebab-case")]
+    pub enum LoginStatus {
+        /// Not decided yet: ask again after this many seconds.
+        Pending { poll_after_secs: u64 },
+        /// The person said no, or the approval was not collected in time.
+        Denied,
+        /// The new agent token, for the person's whole account. Its secret is shown this
+        /// once.
+        Approved {
+            token: String,
+            record: Box<AgentToken>,
+        },
     }
 
     pub struct UploadRequest {
@@ -845,9 +857,52 @@ impl std::fmt::Display for ResponseState {
     }
 }
 
+/// The short code for a login's challenge, such as `BDFG-HJKL`, which `rt login` prints and
+/// the page that approves it shows, for the person to compare.
+pub fn login_code(challenge: &str) -> String {
+    const LETTERS: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
+    let mut code: String = challenge
+        .bytes()
+        .take(8)
+        .map(|b| char::from(LETTERS[usize::from(b) % LETTERS.len()]))
+        .collect();
+    if code.len() > 4 {
+        code.insert(4, '-');
+    }
+    code
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn login_codes() {
+        // By hand: 'n' is 110, 110 % 20 = 10, and LETTERS[10] is N; and so on.
+        assert_eq!(login_code("nhunP0m31yB-ZVumewHZDFnxtujVFf98"), "NGWN-BLMP");
+        assert_ne!(login_code("abcdefgh"), login_code("abcdefgi"));
+        assert_eq!(login_code(""), "");
+    }
+
+    /// Someone who asks for a token for one project must not get one for everything.
+    #[test]
+    fn a_token_for_some_projects_is_refused() {
+        let new = r#"{"name":"a","role":"coder","expires_in_days":null}"#;
+        assert!(serde_json::from_str::<CreateToken>(new).is_ok());
+        let old = r#"{"name":"a","role":"coder","projects":["me/app"],"expires_in_days":null}"#;
+        assert!(serde_json::from_str::<CreateToken>(old).is_err());
+    }
+
+    #[test]
+    fn login_statuses_on_the_wire() {
+        let pending = serde_json::to_value(LoginStatus::Pending { poll_after_secs: 3 }).unwrap();
+        assert_eq!(
+            pending,
+            serde_json::json!({"status": "pending", "poll_after_secs": 3})
+        );
+        let denied = serde_json::to_value(LoginStatus::Denied).unwrap();
+        assert_eq!(denied, serde_json::json!({"status": "denied"}));
+    }
 
     /// Search results as the server sends them: kinds in kebab case, and `mark` only on
     /// what matched.

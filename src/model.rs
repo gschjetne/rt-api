@@ -730,6 +730,140 @@ api_types! {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         pub mark: bool,
     }
+
+    /// A webhook of the caller's: where the instance POSTs an event when one of their
+    /// reviews waits for a decision. Its URL and secrets are never told again.
+    pub struct Webhook {
+        pub id: String,
+        /// The destination's scheme and host, such as `https://hooks.example.com`. Not its
+        /// path, which on some receivers is itself a secret.
+        pub destination: String,
+        /// How the receiver knows a request comes from the instance; at least one.
+        pub auth: Vec<WebhookAuth>,
+        /// The only project it hears about; all of them when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub project: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub label: Option<String>,
+        /// Turned off by the instance when the receiver answers 410 Gone.
+        pub enabled: bool,
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+        pub created_at: Timestamp,
+        /// The latest attempt to deliver something to it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub last_delivery: Option<WebhookDelivery>,
+    }
+
+    #[serde(rename_all = "kebab-case")]
+    #[derive(Copy, Eq)]
+    pub enum WebhookAuth {
+        /// `Authorization: Bearer <secret>`.
+        Bearer,
+        /// An HMAC-SHA256 signature in `webhook-signature`, as in Standard Webhooks.
+        Signature,
+    }
+
+    /// An attempt to deliver an event.
+    pub struct WebhookDelivery {
+        pub event_id: String,
+        /// `review.decision_needed` or `webhook.test`.
+        pub event_type: String,
+        pub state: WebhookDeliveryState,
+        /// Which attempt at this event it was, from 1.
+        pub attempt: u32,
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+        pub at: Timestamp,
+        /// What the receiver answered, if it did.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub http_status: Option<u16>,
+        /// Why it was not delivered.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pub error: Option<String>,
+        /// When it is tried again, if it is.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
+        pub next_attempt_at: Option<Timestamp>,
+    }
+
+    #[serde(rename_all = "kebab-case")]
+    #[derive(Copy, Eq)]
+    pub enum WebhookDeliveryState {
+        /// The receiver took it (any 2xx), which says nothing of what it did with it.
+        Delivered,
+        /// Not delivered yet; it is tried again.
+        Retrying,
+        /// Given up.
+        Failed,
+    }
+
+    /// What a webhook's receiver is sent, as the JSON body of a POST. It is data, not
+    /// instructions. It may come more than once, with the same `event_id`, and events may
+    /// come out of order: the review itself says how things stand.
+    pub struct WebhookEvent {
+        /// 1.
+        pub schema_version: u32,
+        pub event_id: String,
+        #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
+        pub occurred_at: Timestamp,
+        #[serde(flatten)]
+        pub body: WebhookEventBody,
+    }
+
+    #[serde(tag = "type")]
+    pub enum WebhookEventBody {
+        /// A review was opened with decisions for the human, or a revision of its document
+        /// added or changed some.
+        #[serde(rename = "review.decision_needed")]
+        DecisionNeeded {
+            project: String,
+            session_id: String,
+            session_rev: u64,
+            /// The review's page, where the human answers. It gives nobody access.
+            session_url: String,
+            /// Every decision waiting for the human, not only the new ones.
+            pending_decisions: Vec<PendingDecision>,
+        },
+        /// Sent on request, to try a webhook.
+        #[serde(rename = "webhook.test")]
+        Test,
+    }
+
+    pub struct PendingDecision {
+        pub id: String,
+        pub number: u32,
+        pub version: u32,
+    }
+}
+
+/// Register a webhook, with a `bearer` secret, a `signing_secret`, or both. Its `Debug`
+/// shows neither, nor the URL.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(ToSchema))]
+#[serde(deny_unknown_fields)]
+pub struct CreateWebhook {
+    /// Where to POST events: an `https://` address on the public internet.
+    pub url: String,
+    /// Sent as `Authorization: Bearer <secret>`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bearer: Option<String>,
+    /// Signs each request as in Standard Webhooks: `whsec_` and 24 to 64 bytes in base64.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_secret: Option<String>,
+    /// Only this project's reviews; all of the caller's when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// What it is for, in a few words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
+impl std::fmt::Debug for CreateWebhook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CreateWebhook")
+            .field("project", &self.project)
+            .field("label", &self.label)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Answer {
@@ -927,5 +1061,50 @@ mod tests {
         assert!(results.hits[0].snippet[1].mark);
         assert_eq!(serde_json::to_value(&results).unwrap(), json);
         assert_eq!(HitKind::Draft.to_string(), "draft");
+    }
+
+    /// Events as receivers see them: flat, with a dotted `type`.
+    #[test]
+    fn webhook_events_on_the_wire() {
+        let json = serde_json::json!({
+            "schema_version": 1,
+            "event_id": "evt_1",
+            "occurred_at": "2026-01-01T12:00:00Z",
+            "type": "review.decision_needed",
+            "project": "alice/app",
+            "session_id": "k3x9",
+            "session_rev": 3,
+            "session_url": "https://rt.example.com/sessions/k3x9",
+            "pending_decisions": [{ "id": "db", "number": 1, "version": 2 }],
+        });
+        let event: WebhookEvent = serde_json::from_value(json.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&event).unwrap(), json);
+        let test = WebhookEvent {
+            body: WebhookEventBody::Test,
+            ..event
+        };
+        assert_eq!(
+            serde_json::to_value(&test).unwrap(),
+            serde_json::json!({
+                "schema_version": 1,
+                "event_id": "evt_1",
+                "occurred_at": "2026-01-01T12:00:00Z",
+                "type": "webhook.test",
+            })
+        );
+    }
+
+    #[test]
+    fn a_new_webhook_prints_no_secrets() {
+        let new = CreateWebhook {
+            url: "https://hooks.example.com/path-secret".into(),
+            bearer: Some("bearer-secret".into()),
+            signing_secret: Some("whsec_signing-secret".into()),
+            project: None,
+            label: Some("coordinator".into()),
+        };
+        let printed = format!("{new:?}");
+        assert!(printed.contains("coordinator"));
+        assert!(!printed.contains("secret"), "{printed}");
     }
 }

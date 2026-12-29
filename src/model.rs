@@ -786,7 +786,7 @@ api_types! {
     pub enum WebhookDeliveryState {
         /// The receiver took it (any 2xx), which says nothing of what it did with it.
         Delivered,
-        /// Given up, after a few tries over about a minute.
+        /// Given up, after a few tries.
         Failed,
     }
 

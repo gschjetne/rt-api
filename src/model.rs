@@ -749,7 +749,7 @@ api_types! {
         pub enabled: bool,
         #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
         pub created_at: Timestamp,
-        /// The latest attempt to deliver something to it.
+        /// What came of the latest event sent to it.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub last_delivery: Option<WebhookDelivery>,
     }
@@ -763,14 +763,14 @@ api_types! {
         Signature,
     }
 
-    /// An attempt to deliver an event.
+    /// What came of sending an event.
     pub struct WebhookDelivery {
         pub event_id: String,
         /// `review.decision_needed` or `webhook.test`.
         pub event_type: String,
         pub state: WebhookDeliveryState,
-        /// Which attempt at this event it was, from 1.
-        pub attempt: u32,
+        /// How many times it was tried.
+        pub attempts: u32,
         #[cfg_attr(feature = "openapi", schema(value_type = String, format = DateTime))]
         pub at: Timestamp,
         /// What the receiver answered, if it did.
@@ -779,10 +779,6 @@ api_types! {
         /// Why it was not delivered.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pub error: Option<String>,
-        /// When it is tried again, if it is.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[cfg_attr(feature = "openapi", schema(value_type = Option<String>, format = DateTime))]
-        pub next_attempt_at: Option<Timestamp>,
     }
 
     #[serde(rename_all = "kebab-case")]
@@ -790,9 +786,7 @@ api_types! {
     pub enum WebhookDeliveryState {
         /// The receiver took it (any 2xx), which says nothing of what it did with it.
         Delivered,
-        /// Not delivered yet; it is tried again.
-        Retrying,
-        /// Given up.
+        /// Given up, after a few tries over about a minute.
         Failed,
     }
 

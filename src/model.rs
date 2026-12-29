@@ -766,7 +766,7 @@ api_types! {
     /// What came of sending an event.
     pub struct WebhookDelivery {
         pub event_id: String,
-        /// `review.decision_needed` or `webhook.test`.
+        /// The event's `type`, such as `review.decision_needed`.
         pub event_type: String,
         pub state: WebhookDeliveryState,
         /// How many times it was tried.
@@ -808,21 +808,38 @@ api_types! {
         /// A review was opened with decisions for the human, or a revision of its document
         /// added or changed some.
         #[serde(rename = "review.decision_needed")]
-        DecisionNeeded {
-            project: String,
-            session_id: String,
-            session_rev: u64,
-            /// The review's page, where the human answers. It gives nobody access.
-            session_url: String,
-            /// Every decision waiting for the human, not only the new ones.
-            pending_decisions: Vec<PendingDecision>,
+        DecisionNeeded(ReviewEvent),
+        /// The human sent answers. What they are, the review says.
+        #[serde(rename = "review.answered")]
+        Answered {
+            #[serde(flatten)]
+            review: ReviewEvent,
+            answered_decisions: Vec<DecisionRef>,
         },
+        /// The human accepted the review.
+        #[serde(rename = "review.accepted")]
+        Accepted(ReviewEvent),
+        /// The review was closed, answered or not.
+        #[serde(rename = "review.closed")]
+        Closed(ReviewEvent),
         /// Sent on request, to try a webhook.
         #[serde(rename = "webhook.test")]
         Test,
     }
 
-    pub struct PendingDecision {
+    /// The review an event is about, as the change it tells of left it.
+    pub struct ReviewEvent {
+        pub project: String,
+        pub session_id: String,
+        pub session_rev: u64,
+        /// The review's page, where the human answers. It gives nobody access.
+        pub session_url: String,
+        /// Every decision without a sent answer to its current version, not only new ones.
+        pub pending_decisions: Vec<DecisionRef>,
+    }
+
+    /// A decision, by its id and version.
+    pub struct DecisionRef {
         pub id: String,
         pub number: u32,
         pub version: u32,
@@ -1073,6 +1090,24 @@ mod tests {
         });
         let event: WebhookEvent = serde_json::from_value(json.clone()).unwrap();
         assert_eq!(serde_json::to_value(&event).unwrap(), json);
+        let WebhookEventBody::DecisionNeeded(review) = event.body.clone() else {
+            panic!("{event:?}");
+        };
+        let answered = WebhookEvent {
+            body: WebhookEventBody::Answered {
+                answered_decisions: review.pending_decisions.clone(),
+                review,
+            },
+            ..event.clone()
+        };
+        let mut json = json;
+        json["type"] = "review.answered".into();
+        json["answered_decisions"] = json["pending_decisions"].clone();
+        assert_eq!(serde_json::to_value(&answered).unwrap(), json);
+        assert_eq!(
+            serde_json::from_value::<WebhookEvent>(json).unwrap(),
+            answered
+        );
         let test = WebhookEvent {
             body: WebhookEventBody::Test,
             ..event
